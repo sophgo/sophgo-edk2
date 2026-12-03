@@ -3,6 +3,9 @@ name: sophgo-edk2-build
 on:
   push:
     branches: [ devel-sophgo ]
+    tags:
+      - 'sg2044_edk2_*'   # per-SoC release tag, e.g. sg2044_edk2_20261203
+      - 'sg2042_edk2_*'
   pull_request:
     branches: [ devel-sophgo ]
   workflow_dispatch:
@@ -10,33 +13,50 @@ on:
     - cron: "0 2 * * *"
 
 jobs:
+  # A per-SoC release tag builds only that SoC's platforms; branch pushes,
+  # pull requests, dispatch and the nightly run build all of them. The
+  # selected matrix is passed to build-edk2 as JSON.
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Select the build matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+
+          sg2044='[
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SD3-10"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SD3-10-LB"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SD3-12"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SRA3-40"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SRA3-40-LB"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SRA3-40-8"},
+            {"M_CHIP":"sg2044","M_PLAT_NAME":"SRM31"}
+          ]'
+          mango='[
+            {"M_CHIP":"mango","M_PLAT_NAME":"SG2042-EVB"},
+            {"M_CHIP":"mango","M_PLAT_NAME":"MilkV-Pioneer"},
+            {"M_CHIP":"mango","M_PLAT_NAME":"SRA1-20"}
+          ]'
+
+          case "${GITHUB_REF_NAME}" in
+            sg2044_edk2_*)
+              matrix=$(jq -c . <<< "${sg2044}") ;;
+            sg2042_edk2_*)
+              matrix=$(jq -c . <<< "${mango}") ;;
+            *)
+              matrix=$(jq -c -n --argjson a "${sg2044}" --argjson b "${mango}" \
+                        '$a + $b') ;;
+          esac
+          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+
   build-edk2:
+    needs: prepare
     runs-on: ubuntu-24.04
     strategy:
-      matrix:
-        include:
-          # SG2044: full firmware.bin/img packaging flow
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SD3-10
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SD3-10-LB
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SD3-12
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SRA3-40
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SRA3-40-LB
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SRA3-40-8
-          - M_CHIP: sg2044
-            M_PLAT_NAME: SRM31
-          # SG2042 (mango): full firmware.bin/img packaging flow
-          - M_CHIP: mango
-            M_PLAT_NAME: SG2042-EVB
-          - M_CHIP: mango
-            M_PLAT_NAME: MilkV-Pioneer
-          - M_CHIP: mango
-            M_PLAT_NAME: SRA1-20
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     env:
       mainline_elf_toolchain: https://github.com/riscv-collab/riscv-gnu-toolchain/releases/download/2026.07.15
@@ -64,7 +84,9 @@ jobs:
         with:
           repository: sophgo/sophgo-edk2
           path: sophgo-edk2
-          ref: devel-sophgo
+          # Build the commit/merge/tag that triggered the run, not the
+          # branch head: a release tag must build the tagged revision.
+          ref: ${{ github.ref }}
           submodules: recursive
 
       - name: prepare
@@ -79,6 +101,7 @@ jobs:
               cp -v $RV_FIRMWARE_INSTALL_DIR/firmware.bin $GITHUB_WORKSPACE/artifact/firmware.bin
               cp -v $RV_FIRMWARE_INSTALL_DIR/firmware.img $GITHUB_WORKSPACE/artifact/firmware.img
               cp -v $RV_FIRMWARE_INSTALL_DIR/${PLAT^^}.fd $GITHUB_WORKSPACE/artifact/${PLAT}.fd
+              cp -v $RV_FIRMWARE_INSTALL_DIR/obmc-bios.tar.gz $GITHUB_WORKSPACE/artifact/obmc-bios.tar.gz
 
       - name: 'Upload Build Artifact'
         uses: actions/upload-artifact@v4
@@ -86,3 +109,140 @@ jobs:
           name: sophgo-edk2-firmware-${{ matrix.M_CHIP }}-${{ matrix.M_PLAT_NAME }}
           path: artifact/
           retention-days: 30
+
+  # Tag pushes publish a GitHub Release with the per-platform binaries.
+  # Branch pushes, pull requests and the nightly run only run the build.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-edk2
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # required to create the release and upload assets
+    steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+        with:
+          repository: sophgo/sophgo-edk2
+          ref: ${{ github.ref }}
+          submodules: recursive
+
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: sophgo-edk2-firmware-*
+
+      - name: Check version consistency
+        run: |
+          set -euo pipefail
+          note_ver=$(grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+' \
+                     release-note/sg2044_firmware_release_note.md \
+                     | head -1 | cut -c3-)
+          note_ver2=$(grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+' \
+                      release-note/sg2042_firmware_release_note.md \
+                      | head -1 | cut -c3-)
+          if [ "${note_ver}" != "${note_ver2}" ]; then
+            echo "release notes disagree: ${note_ver} vs ${note_ver2}" >&2
+            exit 1
+          fi
+          for pkg in SG2044Pkg/SG2044Common.dsc.inc SG2042Pkg/SG2042Common.dsc.inc; do
+            pcd=$(grep -oE 'PcdBiosVersionString\|L"[0-9.]+"' \
+                  "edk2-platforms/Platform/Sophgo/${pkg}" \
+                  | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+            if [ "${pcd}" != "${note_ver}" ]; then
+              echo "${pkg}: PcdBiosVersionString ${pcd} != ${note_ver}" >&2
+              exit 1
+            fi
+          done
+          tag_ver=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "${GITHUB_REF_NAME}" \
+                    | head -1 || true)
+          if [ -n "${tag_ver}" ] && [ "${tag_ver}" != "${note_ver}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match version ${note_ver}" >&2
+            exit 1
+          fi
+
+      - name: Collect release files
+        run: |
+          set -euo pipefail
+          mkdir -p release
+
+          # A per-SoC tag releases only that SoC; a unified tag releases both.
+          soc=""
+          case "${GITHUB_REF_NAME}" in
+            sg2044_*) soc=sg2044 ;;
+            sg2042_*) soc=mango ;;
+          esac
+
+          for d in dist/*/; do
+            name=$(basename "$d")                 # sophgo-edk2-firmware-<chip>-<plat>
+            rest=${name#sophgo-edk2-firmware-}
+            chip=${rest%%-*}
+            plat=${rest#"${chip}"-}
+            if [ -n "${soc}" ] && [ "${chip}" != "${soc}" ]; then
+              continue
+            fi
+            cp -v "${d}/firmware.bin" "release/${plat}-firmware.bin"
+            cp -v "${d}"/*.fd "release/${plat}.fd"
+            cp -v "${d}/firmware.img" "release/${plat}-firmware.img"
+            cp -v "${d}/obmc-bios.tar.gz" "release/${plat}-obmc-bios.tar.gz"
+          done
+          ( cd release && sha256sum -- * > SHA256SUMS )
+          ls -l release
+
+      - name: Compose release notes
+        run: |
+          set -euo pipefail
+
+          # Version from the tag when it carries one (sophgo-edk2_3.1.0
+          # -> 3.1.0); date-only tags fall back to the newest entry in the
+          # release notes.
+          ver=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "${GITHUB_REF_NAME}" \
+                | head -1 || true)
+          if [ -z "${ver}" ]; then
+            ver=$(grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+' \
+                  release-note/sg2044_firmware_release_note.md \
+                  | head -1 | cut -c3- || true)
+          fi
+
+          if [ -z "${ver}" ]; then
+            echo "See release-note/ in the source tree for details." > release-notes.md
+            exit 0
+          fi
+
+          {
+            echo "Firmware version ${ver}. Each platform is published as"
+            echo '`<platform>-firmware.bin`, `<platform>-firmware.img`,'
+            echo '`<platform>.fd` and `<platform>-obmc-bios.tar.gz`; see'
+            echo '`SHA256SUMS` for checksums.'
+            echo
+            # Only publish the tagged SoC's section; a unified tag would
+            # publish both.
+            case "${GITHUB_REF_NAME}" in
+              sg2044_*) socs="sg2044" ;;
+              sg2042_*) socs="sg2042" ;;
+              *)        socs="sg2044 sg2042" ;;
+            esac
+            for soc in ${socs}; do
+              echo "## ${soc^^} (${ver})"
+              echo
+              awk -v v="${ver}" '/^# / { keep = ($2 ~ ("^" v "_")) } keep' \
+                  "release-note/${soc}_firmware_release_note.md" \
+                | sed '1d; /./,$!d; s/^## /### /'
+              echo
+            done
+          } > release-notes.md
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" \
+              --title "$tag" \
+              --notes-file release-notes.md \
+              release/*
+          fi
