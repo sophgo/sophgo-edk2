@@ -43,12 +43,12 @@ jobs:
 
           case "${GITHUB_REF_NAME}" in
             sg2044_edk2_*)
-              matrix=$(jq -c . <<< "${sg2044}") ;;
+              matrix=$(jq -c -n --argjson a "${sg2044}" '{"include": $a}') ;;
             sg2042_edk2_*)
-              matrix=$(jq -c . <<< "${mango}") ;;
+              matrix=$(jq -c -n --argjson a "${mango}" '{"include": $a}') ;;
             *)
               matrix=$(jq -c -n --argjson a "${sg2044}" --argjson b "${mango}" \
-                        '$a + $b') ;;
+                        '{"include": ($a + $b)}') ;;
           esac
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
 
