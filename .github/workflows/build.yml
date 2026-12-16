@@ -259,11 +259,17 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release/* --clobber
-          else
+          if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" \
               --title "$tag" \
-              --notes-file release-notes.md \
-              release/*
+              --notes-file release-notes.md
           fi
+
+          # GitHub lists release assets in upload-completion order and offers
+          # no way to sort them. Uploading release/* in one call lets the
+          # uploads race, so the asset list came out scrambled; uploading one
+          # file at a time in name order leaves it in that same order.
+          find release -maxdepth 1 -type f -print | LC_ALL=C sort | \
+            while read -r f; do
+              gh release upload "$tag" "$f" --clobber
+            done
