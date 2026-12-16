@@ -43,6 +43,37 @@ fi
 
 RISCV64_ELF_CROSS_COMPILE=${RISCV64_ELF_CROSS_COMPILE:-"riscv64-unknown-elf-"}
 
+# Release identity: the single source for the version and date that end up in
+# the firmware. Both come from the newest release-note entry, and the date also
+# seeds SOURCE_DATE_EPOCH, so the DSC strings, the SMBIOS Type 0 release date
+# and the virtual RTC fallback cannot disagree, and a rebuild of the same
+# release is byte-for-byte identical.
+RELEASED_NOTE_PATH="$RV_EDKII_SRC_DIR/release-note"
+if [ "$CHIP" = "mango" ]; then
+	RELEASED_NOTE_MD="$RELEASED_NOTE_PATH/sg2042_firmware_release_note.md"
+else
+	RELEASED_NOTE_MD="$RELEASED_NOTE_PATH/sg2044_firmware_release_note.md"
+fi
+
+RELEASE_ENTRY="$(grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}' \
+	"$RELEASED_NOTE_MD" 2>/dev/null | head -n 1 | cut -c3-)"
+if [ -n "$RELEASE_ENTRY" ]; then
+	FIRMWARE_VERSION="${RELEASE_ENTRY%%_*}"
+	FIRMWARE_DATE="${RELEASE_ENTRY#*_}"
+else
+	FIRMWARE_VERSION="1.0.0"
+	FIRMWARE_DATE="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+fi
+
+# SMBIOS Type 0 wants mm/dd/yyyy. SOURCE_DATE_EPOCH is the naive epoch of
+# 00:00 on that date: the firmware keeps Beijing wall clock, so the epoch it
+# stores is the wall clock interpreted as if it were UTC. Do not swap this
+# for the real UTC instant of that Beijing moment -- it would show up 8 hours
+# early.
+BIOS_RELEASE_DATE="$(date -u -d "$FIRMWARE_DATE" +%m/%d/%Y)"
+SOURCE_DATE_EPOCH="$(date -u -d "$FIRMWARE_DATE 00:00" +%s)"
+export BIOS_RELEASE_DATE SOURCE_DATE_EPOCH
+
 source "$RV_EDKII_SRC_DIR/tools/sign.sh"
 
 function show_rv_env()
@@ -54,6 +85,10 @@ function show_rv_env()
 	echo "RV_OUTPUT_DIR: $RV_OUTPUT_DIR"
 	echo "RV_FIRMWARE_INSTALL_DIR: $RV_FIRMWARE_INSTALL_DIR"
 	echo "RV_FIRMWARE: $RV_FIRMWARE"
+	echo "FIRMWARE_VERSION: $FIRMWARE_VERSION"
+	echo "FIRMWARE_DATE: $FIRMWARE_DATE"
+	echo "BIOS_RELEASE_DATE: $BIOS_RELEASE_DATE"
+	echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"
 }
 
 function show_rv_functions()
@@ -98,9 +133,11 @@ function build_rv_edk2()
 	make -C edk2/BaseTools -j$(nproc)
 
 	if [ "$CHIP" = "mango" ]; then
-		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -p Platform/Sophgo/SG2042Pkg/${PLAT}/${PLAT}.dsc
+		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -D BIOS_RELEASE_DATE=$BIOS_RELEASE_DATE \
+			-p Platform/Sophgo/SG2042Pkg/${PLAT}/${PLAT}.dsc
 	else
-		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -p Platform/Sophgo/SG2044Pkg/${PLAT}/${PLAT}.dsc
+		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -D BIOS_RELEASE_DATE=$BIOS_RELEASE_DATE \
+			-p Platform/Sophgo/SG2044Pkg/${PLAT}/${PLAT}.dsc
 	fi
 
 	popd
@@ -163,7 +200,6 @@ function build_rv_firmware_bin()
 	rm -f firmware*.bin
 
 	if [ "$CHIP" = "mango" ]; then
-		local RELEASED_NOTE_MD="$RELEASED_NOTE_PATH/sg2042_firmware_release_note.md"
 		./pack -a -p fip.bin -t 0x600000 -f fip.bin -o 0x30000 firmware.bin
 		./pack -a -p ${PLAT}.fd -t 0x600000 -f ${PLAT^^}.fd -l 0x2000000 -o 0x2040000 firmware.bin
 		./pack -a -p zsbl.bin -t 0x600000 -f zsbl.bin -l 0x40000000 firmware.bin
@@ -182,7 +218,6 @@ function build_rv_firmware_bin()
 		local PRIVKEY_PATH="$RV_EDKII_SRC_DIR/keys/sophgo-root-private-key.pem"
 		local PUBKEY_PATH="$RV_EDKII_SRC_DIR/keys/sophgo-root-public-key.pem"
 		local PUBKEY_DER_PATH="public_key.der"
-		local RELEASED_NOTE_MD="$RELEASED_NOTE_PATH/sg2044_firmware_release_note.md"
 		./pack -a -p SG2044.fd -t 0x80000 -f ${PLAT^^}.fd -l 0x80200000 -o 0x600000 firmware.bin
 		./pack -a -p fsbl.bin -t 0x80000 -f fsbl.bin -l 0x7010080000 firmware.bin
 		./pack -a -p zsbl.bin -t 0x80000 -f zsbl.bin -l 0x40000000 firmware.bin
@@ -208,13 +243,7 @@ function build_rv_firmware_bin()
 		./pack -a -p public_key.der -t 0x80000 -f $PUBKEY_DER_PATH firmware.bin
 	fi
 
-	if [ ! -e "$RELEASED_NOTE_MD" ] || [ ! -s "$RELEASED_NOTE_MD" ];then
-		local version="1.0.0"
-	else
-		local FIRST_MATCH=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}' "$RELEASED_NOTE_MD" | head -n 1)
-		local version="$(echo "$FIRST_MATCH" | cut -d'_' -f1)"
-	fi
-	echo -n ${version} | ./pack -a -o 0x0 firmware.bin
+	echo -n ${FIRMWARE_VERSION} | ./pack -a -o 0x0 firmware.bin
 
 	# generate open-bmc tar ball
 	if [ "$CHIP" = "mango" ]; then
@@ -223,7 +252,7 @@ function build_rv_firmware_bin()
 		local machine=${PLAT^^}
 	fi
 	cp firmware.bin image-bmc
-	"$RV_EDKII_SRC_DIR/tools/gen-tar-for-bmc.sh" image-bmc -o obmc-bios.tar.gz -m $machine -v $version -s
+	"$RV_EDKII_SRC_DIR/tools/gen-tar-for-bmc.sh" image-bmc -o obmc-bios.tar.gz -m $machine -v $FIRMWARE_VERSION -s
 
 	rm -f image-bmc pack *.md sign *.sig $PUBKEY_DER_PATH
 
