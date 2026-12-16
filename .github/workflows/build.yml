@@ -73,7 +73,15 @@ jobs:
 
       - name: Install software
         run: |
-              sudo apt update && \
+              # The runner image preinstalls the Microsoft APT source, which
+              # has intermittently failed with 403 and a signing-key mismatch
+              # and aborts "apt update" outright. Nothing here needs it, so
+              # drop the source and its key before updating.
+              sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                         /etc/apt/sources.list.d/microsoft-prod.sources \
+                         /etc/apt/trusted.gpg.d/microsoft.gpg \
+                         /usr/share/keyrings/microsoft-prod.gpg
+              sudo apt update
               sudo apt install -y build-essential gawk python3 uuid-dev \
                                   acpica-tools openssl parted kpartx dosfstools
 
