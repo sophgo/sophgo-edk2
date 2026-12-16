@@ -161,9 +161,21 @@ jobs:
               sg2042) pkg=SG2042Pkg/SG2042Common.dsc.inc ;;
             esac
 
-            note_ver=$(grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+' \
-                       "release-note/${soc}_firmware_release_note.md" \
-                       | head -1 | cut -c3- || true)
+            # The newest release entry carries the whole release identity,
+            # "<x.y.z>_<YYYY-MM-DD>". A release candidate differs from the
+            # release only by its tag name, so the entry never carries -rc:
+            # tools/envsetup.sh falls back to 1.0.0 and today's date on any
+            # other form.
+            note_entry=$(grep -m1 '^# [0-9]' "release-note/${soc}_firmware_release_note.md" \
+                         | grep -oE '^# [0-9]+\.[0-9]+\.[0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}' \
+                         || true)
+            if [ -z "${note_entry}" ]; then
+              echo "${soc}: the newest release note entry must be '# <x.y.z>_<YYYY-MM-DD>'" >&2
+              exit 1
+            fi
+            note_ver=${note_entry#'# '}
+            note_ver=${note_ver%%_*}
+            note_date=${note_entry##*_}
             pcd_ver=$(grep -oE 'PcdBiosVersionString\|L"[0-9.]+"' \
                       "edk2-platforms/Platform/Sophgo/${pkg}" \
                       | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
@@ -178,6 +190,22 @@ jobs:
             fi
             if [ -n "${tag_ver}" ] && [ "${tag_ver}" != "${note_ver}" ]; then
               echo "${soc}: tag ${GITHUB_REF_NAME} (${tag_ver}) != release note ${note_ver}" >&2
+              exit 1
+            fi
+
+            # The DSC DEFINE is only the fallback for a build that bypasses
+            # envsetup, but it must agree with the heading so that both build
+            # paths carry one date.
+            dsc_date=$(grep -oE 'DEFINE +BIOS_RELEASE_DATE += +[0-9]{2}/[0-9]{2}/[0-9]{4}' \
+                       "edk2-platforms/Platform/Sophgo/${pkg}" \
+                       | grep -oE '[0-9]{2}/[0-9]{2}/[0-9]{4}' | head -1 || true)
+            if [ -z "${dsc_date}" ]; then
+              echo "${soc}: missing BIOS_RELEASE_DATE in ${pkg}" >&2
+              exit 1
+            fi
+            note_mdY="${note_date:5:2}/${note_date:8:2}/${note_date:0:4}"
+            if [ "${dsc_date}" != "${note_mdY}" ]; then
+              echo "${soc}: DSC BIOS_RELEASE_DATE ${dsc_date} != release note ${note_date}" >&2
               exit 1
             fi
           done
