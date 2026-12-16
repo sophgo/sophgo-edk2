@@ -74,6 +74,23 @@ BIOS_RELEASE_DATE="$(date -u -d "$FIRMWARE_DATE" +%m/%d/%Y)"
 SOURCE_DATE_EPOCH="$(date -u -d "$FIRMWARE_DATE 00:00" +%s)"
 export BIOS_RELEASE_DATE SOURCE_DATE_EPOCH
 
+# Build identifier, reported after the BIOS version in SMBIOS Type 0 as
+# "<version>+g<short hash>": the hash is of the commit being built. The tag
+# name is left out on purpose: a release candidate and the release are built
+# from one commit, and the firmware built from it is the same bytes either
+# way. It stays empty outside a git repository, and the BIOS version is then
+# reported alone.
+BUILD_COMMIT="$(git -C "$RV_EDKII_SRC_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+if [ -n "$BUILD_COMMIT" ]; then
+	BUILD_ID="g${BUILD_COMMIT}"
+else
+	BUILD_ID=""
+fi
+# Nothing is passed for an empty identifier, so that the DSC default applies.
+BUILD_ID_DEFINE=()
+[ -n "$BUILD_ID" ] && BUILD_ID_DEFINE=(-D "BUILD_ID=${BUILD_ID}")
+export BUILD_ID
+
 source "$RV_EDKII_SRC_DIR/tools/sign.sh"
 
 function show_rv_env()
@@ -89,6 +106,7 @@ function show_rv_env()
 	echo "FIRMWARE_DATE: $FIRMWARE_DATE"
 	echo "BIOS_RELEASE_DATE: $BIOS_RELEASE_DATE"
 	echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"
+	echo "BUILD_ID: $BUILD_ID"
 }
 
 function show_rv_functions()
@@ -134,10 +152,10 @@ function build_rv_edk2()
 
 	if [ "$CHIP" = "mango" ]; then
 		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -D BIOS_RELEASE_DATE=$BIOS_RELEASE_DATE \
-			-p Platform/Sophgo/SG2042Pkg/${PLAT}/${PLAT}.dsc
+			"${BUILD_ID_DEFINE[@]}" -p Platform/Sophgo/SG2042Pkg/${PLAT}/${PLAT}.dsc
 	else
 		build -a RISCV64 -t $EDK2_TOOLCHAIN -b $TARGET -D BIOS_RELEASE_DATE=$BIOS_RELEASE_DATE \
-			-p Platform/Sophgo/SG2044Pkg/${PLAT}/${PLAT}.dsc
+			"${BUILD_ID_DEFINE[@]}" -p Platform/Sophgo/SG2044Pkg/${PLAT}/${PLAT}.dsc
 	fi
 
 	popd
